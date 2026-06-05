@@ -1,0 +1,447 @@
+// Package storesubmit provides core business logic for app store submission operations.
+// It wraps adb and appctl CLI tools and returns structured results.
+package storesubmit
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// ─── Envelope ────────────────────────────────────────────────────────────────
+
+// Envelope is the top-level JSON output for every command.
+type Envelope struct {
+	SchemaVersion string          `json:"schema_version"`
+	Verdict       string          `json:"verdict"` // "pass" | "fail"
+	Result        json.RawMessage `json:"result,omitempty"`
+	Error         *ErrorDetail    `json:"error,omitempty"`
+}
+
+// ErrorDetail carries structured error information.
+type ErrorDetail struct {
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	Suggestion string `json:"suggestion,omitempty"`
+}
+
+// NewPass builds a passing envelope around any result value.
+func NewPass(result any) Envelope {
+	raw, _ := json.Marshal(result)
+	return Envelope{SchemaVersion: "1", Verdict: "pass", Result: raw}
+}
+
+// NewFail builds a failing envelope.
+func NewFail(code, message, suggestion string) Envelope {
+	return Envelope{
+		SchemaVersion: "1",
+		Verdict:       "fail",
+		Error:         &ErrorDetail{Code: code, Message: message, Suggestion: suggestion},
+	}
+}
+
+// ─── Tool helpers ────────────────────────────────────────────────────────────
+
+// ToolCheck reports whether a named binary is available on PATH.
+type ToolCheck struct {
+	Name      string `json:"name"`
+	Available bool   `json:"available"`
+	Path      string `json:"path,omitempty"`
+	Version   string `json:"version,omitempty"`
+}
+
+// CheckTool probes a single binary.
+func CheckTool(name string) ToolCheck {
+	p, err := exec.LookPath(name)
+	if err != nil {
+		return ToolCheck{Name: name, Available: false}
+	}
+	tc := ToolCheck{Name: name, Available: true, Path: p}
+	// Try --version for a quick version string.
+	out, err := exec.Command(name, "version").CombinedOutput()
+	if err != nil {
+		out, _ = exec.Command(name, "--version").CombinedOutput()
+	}
+	line := strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0]
+	if len(line) > 80 {
+		line = line[:80]
+	}
+	tc.Version = line
+	return tc
+}
+
+// runCommand executes a command, captures stdout/stderr, and returns them.
+func runCommand(name string, args ...string) (stdout, stderr string, err error) {
+	var outBuf, errBuf bytes.Buffer
+	cmd := exec.Command(name, args...)
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err = cmd.Run()
+	return strings.TrimSpace(outBuf.String()), strings.TrimSpace(errBuf.String()), err
+}
+
+// ─── Upload ──────────────────────────────────────────────────────────────────
+
+// UploadParams holds parameters for the upload command.
+type UploadParams struct {
+	Path    string // path to .aab or .ipa file
+	App     string // application ID / bundle ID
+	Track   string // e.g. "internal", "alpha", "beta", "production"
+	Store   string // "google" | "apple" (inferred from file extension if empty)
+	DryRun  bool
+}
+
+// UploadResult is the structured result for an upload.
+type UploadResult struct {
+	App       string    `json:"app"`
+	File      string    `json:"file"`
+	Store     string    `json:"store"`
+	Track     string    `json:"track"`
+	VersionCode string  `json:"version_code,omitempty"`
+	UploadedAt string   `json:"uploaded_at"`
+	DryRun    bool      `json:"dry_run"`
+	Output    string    `json:"output,omitempty"`
+}
+
+// Upload uploads an AAB or IPA to the appropriate app store via appctl.
+func Upload(p UploadParams) Envelope {
+	if p.Path == "" {
+		return NewFail("missing_path", "no file path provided", "pass --path /path/to/app.aab or --path /path/to/app.ipa")
+	}
+	abs, err := filepath.Abs(p.Path)
+	if err != nil {
+		return NewFail("bad_path", fmt.Sprintf("cannot resolve path: %v", err), "check the file path")
+	}
+	if _, err := os.Stat(abs); err != nil {
+		return NewFail("file_not_found", fmt.Sprintf("file not found: %s", abs), "verify the file exists")
+	}
+
+	ext := strings.ToLower(filepath.Ext(abs))
+	store := p.Store
+	if store == "" {
+		switch ext {
+		case ".aab", ".apk":
+			store = "google"
+		case ".ipa":
+			store = "apple"
+		default:
+			return NewFail("unknown_format", fmt.Sprintf("unrecognised file extension: %s", ext),
+				"provide a .aab, .apk, or .ipa file")
+		}
+	}
+
+	track := p.Track
+	if track == "" {
+		track = "internal"
+	}
+
+	if p.App == "" {
+		return NewFail("missing_app", "no app identifier provided", "pass --app com.example.myapp")
+	}
+
+	args := []string{"upload",
+		"--app", p.App,
+		"--file", abs,
+		"--track", track,
+		"--store", store,
+	}
+	if p.DryRun {
+		args = append(args, "--dry-run")
+	}
+
+	stdout, stderr, err := runCommand("appctl", args...)
+	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	if err != nil {
+		return NewFail("upload_failed",
+			fmt.Sprintf("appctl upload failed: %v", err),
+			combined)
+	}
+
+	return NewPass(UploadResult{
+		App:        p.App,
+		File:       abs,
+		Store:      store,
+		Track:      track,
+		UploadedAt: time.Now().UTC().Format(time.RFC3339),
+		DryRun:     p.DryRun,
+		Output:     combined,
+	})
+}
+
+// ─── Promote ─────────────────────────────────────────────────────────────────
+
+// PromoteParams holds parameters for the promote command.
+type PromoteParams struct {
+	App       string
+	FromTrack string
+	ToTrack   string
+	Store     string
+	DryRun    bool
+}
+
+// PromoteResult is the structured result for a promote operation.
+type PromoteResult struct {
+	App       string `json:"app"`
+	Store     string `json:"store"`
+	FromTrack string `json:"from_track"`
+	ToTrack   string `json:"to_track"`
+	DryRun    bool   `json:"dry_run"`
+	Output    string `json:"output,omitempty"`
+}
+
+// Promote moves a build from one track to another via appctl.
+func Promote(p PromoteParams) Envelope {
+	if p.App == "" {
+		return NewFail("missing_app", "no app identifier provided", "pass --app com.example.myapp")
+	}
+	if p.FromTrack == "" || p.ToTrack == "" {
+		return NewFail("missing_tracks", "both --from and --to tracks are required",
+			"example: --from internal --to alpha")
+	}
+
+	store := p.Store
+	if store == "" {
+		store = "google"
+	}
+
+	args := []string{"promote",
+		"--app", p.App,
+		"--from", p.FromTrack,
+		"--to", p.ToTrack,
+		"--store", store,
+	}
+	if p.DryRun {
+		args = append(args, "--dry-run")
+	}
+
+	stdout, stderr, err := runCommand("appctl", args...)
+	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	if err != nil {
+		return NewFail("promote_failed",
+			fmt.Sprintf("appctl promote failed: %v", err),
+			combined)
+	}
+
+	return NewPass(PromoteResult{
+		App:       p.App,
+		Store:     store,
+		FromTrack: p.FromTrack,
+		ToTrack:   p.ToTrack,
+		DryRun:    p.DryRun,
+		Output:    combined,
+	})
+}
+
+// ─── Rollout ─────────────────────────────────────────────────────────────────
+
+// RolloutParams holds parameters for staged rollout operations.
+type RolloutParams struct {
+	App        string
+	Track      string
+	Store      string
+	Percentage float64 // 0–100
+	Halt       bool    // if true, halt the current rollout
+	DryRun     bool
+}
+
+// RolloutResult is the structured result for a rollout operation.
+type RolloutResult struct {
+	App        string  `json:"app"`
+	Store      string  `json:"store"`
+	Track      string  `json:"track"`
+	Percentage float64 `json:"percentage"`
+	Halted     bool    `json:"halted"`
+	DryRun     bool    `json:"dry_run"`
+	Output     string  `json:"output,omitempty"`
+}
+
+// Rollout sets or halts a staged rollout percentage via appctl.
+func Rollout(p RolloutParams) Envelope {
+	if p.App == "" {
+		return NewFail("missing_app", "no app identifier provided", "pass --app com.example.myapp")
+	}
+
+	track := p.Track
+	if track == "" {
+		track = "production"
+	}
+	store := p.Store
+	if store == "" {
+		store = "google"
+	}
+
+	if !p.Halt {
+		if p.Percentage < 0 || p.Percentage > 100 {
+			return NewFail("invalid_percentage",
+				fmt.Sprintf("percentage %.1f is out of range [0, 100]", p.Percentage),
+				"use a value between 0 and 100")
+		}
+	}
+
+	var args []string
+	if p.Halt {
+		args = []string{"rollout", "halt",
+			"--app", p.App,
+			"--track", track,
+			"--store", store,
+		}
+	} else {
+		args = []string{"rollout", "set",
+			"--app", p.App,
+			"--track", track,
+			"--store", store,
+			"--percentage", fmt.Sprintf("%.1f", p.Percentage),
+		}
+	}
+	if p.DryRun {
+		args = append(args, "--dry-run")
+	}
+
+	stdout, stderr, err := runCommand("appctl", args...)
+	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	if err != nil {
+		return NewFail("rollout_failed",
+			fmt.Sprintf("appctl rollout failed: %v", err),
+			combined)
+	}
+
+	return NewPass(RolloutResult{
+		App:        p.App,
+		Store:      store,
+		Track:      track,
+		Percentage: p.Percentage,
+		Halted:     p.Halt,
+		DryRun:     p.DryRun,
+		Output:     combined,
+	})
+}
+
+// ─── Status ──────────────────────────────────────────────────────────────────
+
+// StatusParams holds parameters for the status command.
+type StatusParams struct {
+	App   string
+	Store string
+	Track string // empty = all tracks
+}
+
+// TrackStatus represents the current state of a single release track.
+type TrackStatus struct {
+	Track      string  `json:"track"`
+	Version    string  `json:"version,omitempty"`
+	Status     string  `json:"status,omitempty"`
+	Percentage float64 `json:"rollout_percentage,omitempty"`
+	Raw        string  `json:"raw,omitempty"`
+}
+
+// StatusResult is the structured result for a status query.
+type StatusResult struct {
+	App    string        `json:"app"`
+	Store  string        `json:"store"`
+	Tracks []TrackStatus `json:"tracks"`
+	Raw    string        `json:"raw,omitempty"`
+}
+
+// Status queries the current release status of an app via appctl.
+func Status(p StatusParams) Envelope {
+	if p.App == "" {
+		return NewFail("missing_app", "no app identifier provided", "pass --app com.example.myapp")
+	}
+
+	store := p.Store
+	if store == "" {
+		store = "google"
+	}
+
+	args := []string{"status", "--app", p.App, "--store", store}
+	if p.Track != "" {
+		args = append(args, "--track", p.Track)
+	}
+
+	stdout, stderr, err := runCommand("appctl", args...)
+	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	if err != nil {
+		return NewFail("status_failed",
+			fmt.Sprintf("appctl status failed: %v", err),
+			combined)
+	}
+
+	// Try to parse structured JSON from appctl; fall back to raw output.
+	result := StatusResult{App: p.App, Store: store, Raw: combined}
+
+	// If appctl returns JSON lines, attempt to extract track info.
+	var parsed []TrackStatus
+	if jsonErr := json.Unmarshal([]byte(stdout), &parsed); jsonErr == nil {
+		result.Tracks = parsed
+		result.Raw = ""
+	} else {
+		// Build a single-track entry from the track filter if provided.
+		if p.Track != "" {
+			result.Tracks = []TrackStatus{{Track: p.Track, Raw: combined}}
+		}
+	}
+
+	return NewPass(result)
+}
+
+// ─── Diag ────────────────────────────────────────────────────────────────────
+
+// EnvCheck reports whether a required environment variable is set.
+type EnvCheck struct {
+	Name    string `json:"name"`
+	Present bool   `json:"present"`
+	Hint    string `json:"hint,omitempty"`
+}
+
+// DiagResult is the structured result for the diag command.
+type DiagResult struct {
+	Tools  []ToolCheck `json:"tools"`
+	Env    []EnvCheck  `json:"env"`
+	AllOK  bool        `json:"all_ok"`
+}
+
+// envHints maps env var names to human-readable hints.
+var envHints = map[string]string{
+	"GOOGLE_APPLICATION_CREDENTIALS": "path to Google service-account JSON (Play Store uploads)",
+	"APPSTORE_CONNECT_API_KEY":        "App Store Connect API key ID (Apple uploads)",
+	"APPSTORE_CONNECT_ISSUER_ID":      "App Store Connect issuer UUID (Apple uploads)",
+	"APPSTORE_CONNECT_KEY_FILE":       "path to App Store Connect .p8 private key file",
+}
+
+// Diag checks all required tools and environment variables.
+func Diag() DiagResult {
+	tools := []ToolCheck{
+		CheckTool("adb"),
+		CheckTool("appctl"),
+	}
+
+	envVars := []string{
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"APPSTORE_CONNECT_API_KEY",
+		"APPSTORE_CONNECT_ISSUER_ID",
+		"APPSTORE_CONNECT_KEY_FILE",
+	}
+
+	envChecks := make([]EnvCheck, 0, len(envVars))
+	for _, name := range envVars {
+		val := os.Getenv(name)
+		ec := EnvCheck{Name: name, Present: val != "", Hint: envHints[name]}
+		envChecks = append(envChecks, ec)
+	}
+
+	allOK := true
+	for _, t := range tools {
+		if !t.Available {
+			allOK = false
+			break
+		}
+	}
+
+	return DiagResult{Tools: tools, Env: envChecks, AllOK: allOK}
+}
+
