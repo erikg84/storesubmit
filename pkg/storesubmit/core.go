@@ -347,45 +347,144 @@ type StatusResult struct {
 	Raw    string        `json:"raw,omitempty"`
 }
 
-// Status queries the current release status of an app via appctl.
+type appctlStatusApp struct {
+	Alias       string `json:"alias"`
+	ASCID       string `json:"ascId"`
+	PlayPackage string `json:"playPackage"`
+	IOSBundle   string `json:"iosBundle"`
+	BundleID    string `json:"bundleId"`
+}
+
+// resolveStatusApp maps store identifiers to the alias expected by appctl.
+func resolveStatusApp(app, store string) (string, error) {
+	stdout, stderr, err := runCommand("appctl", "apps", "--output", "json")
+	if err != nil {
+		return "", fmt.Errorf("appctl apps failed: %w: %s", err, strings.TrimSpace(stderr))
+	}
+	var response struct {
+		Verdict string          `json:"verdict"`
+		Result  json.RawMessage `json:"result"`
+		Error   *ErrorDetail    `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &response); err != nil {
+		return "", fmt.Errorf("invalid JSON from appctl apps: %w", err)
+	}
+	if response.Verdict != "pass" {
+		if response.Error != nil && response.Error.Message != "" {
+			return "", fmt.Errorf("appctl apps failed: %s", response.Error.Message)
+		}
+		return "", fmt.Errorf("appctl apps returned verdict %q", response.Verdict)
+	}
+	var apps []appctlStatusApp
+	if err := json.Unmarshal(response.Result, &apps); err != nil {
+		return "", fmt.Errorf("invalid app registry from appctl: %w", err)
+	}
+	for _, configured := range apps {
+		if strings.EqualFold(configured.Alias, app) {
+			return configured.Alias, nil
+		}
+		if store == "google" && strings.EqualFold(configured.PlayPackage, app) {
+			return configured.Alias, nil
+		}
+		if store == "apple" && (strings.EqualFold(configured.ASCID, app) ||
+			strings.EqualFold(configured.IOSBundle, app) ||
+			strings.EqualFold(configured.BundleID, app)) {
+			return configured.Alias, nil
+		}
+	}
+	return app, nil
+}
+
+// Status queries Google Play tracks or App Store versions through supported appctl commands.
 func Status(p StatusParams) Envelope {
 	if p.App == "" {
-		return NewFail("missing_app", "no app identifier provided", "pass --app com.example.myapp")
+		return NewFail("missing_app", "no app identifier provided", "pass --app <alias, package, or ASC app ID>")
 	}
-
-	store := p.Store
+	store := strings.ToLower(strings.TrimSpace(p.Store))
 	if store == "" {
 		store = "google"
 	}
-
-	args := []string{"status", "--app", p.App, "--store", store}
-	if p.Track != "" {
-		args = append(args, "--track", p.Track)
+	if store != "google" && store != "apple" {
+		return NewFail("invalid_store", fmt.Sprintf("unsupported store %q", p.Store), "use google or apple")
 	}
-
-	stdout, stderr, err := runCommand("appctl", args...)
+	app, err := resolveStatusApp(p.App, store)
+	if err != nil {
+		return NewFail("status_failed", err.Error(), "check appctl apps --output json and its configuration")
+	}
+	subcommand := "tracks"
+	if store == "apple" {
+		subcommand = "versions"
+	}
+	stdout, stderr, err := runCommand("appctl", subcommand, app, "--output", "json")
 	combined := strings.TrimSpace(stdout + "\n" + stderr)
 	if err != nil {
-		return NewFail("status_failed",
-			fmt.Sprintf("appctl status failed: %v", err),
-			combined)
+		return NewFail("status_failed", fmt.Sprintf("appctl %s failed: %v", subcommand, err), combined)
 	}
-
-	// Try to parse structured JSON from appctl; fall back to raw output.
-	result := StatusResult{App: p.App, Store: store, Raw: combined}
-
-	// If appctl returns JSON lines, attempt to extract track info.
-	var parsed []TrackStatus
-	if jsonErr := json.Unmarshal([]byte(stdout), &parsed); jsonErr == nil {
-		result.Tracks = parsed
-		result.Raw = ""
+	var response struct {
+		Verdict string          `json:"verdict"`
+		Result  json.RawMessage `json:"result"`
+		Error   *ErrorDetail    `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &response); err != nil {
+		return NewFail("invalid_status_response",
+			fmt.Sprintf("invalid JSON from appctl %s: %v", subcommand, err), combined)
+	}
+	if response.Verdict != "pass" {
+		message := fmt.Sprintf("appctl %s returned verdict %q", subcommand, response.Verdict)
+		if response.Error != nil && response.Error.Message != "" {
+			message = response.Error.Message
+		}
+		return NewFail("status_failed", message, "check the appctl response and configured app access")
+	}
+	result := StatusResult{App: p.App, Store: store, Tracks: []TrackStatus{}}
+	if store == "google" {
+		var tracks []struct {
+			Name         string            `json:"name"`
+			Status       string            `json:"status"`
+			VersionName  string            `json:"versionName"`
+			VersionCodes []json.RawMessage `json:"versionCodes"`
+			UserFraction *float64          `json:"userFraction"`
+		}
+		if err := json.Unmarshal(response.Result, &tracks); err != nil {
+			return NewFail("invalid_status_response", fmt.Sprintf("invalid Google Play tracks: %v", err), combined)
+		}
+		for _, track := range tracks {
+			if p.Track != "" && !strings.EqualFold(track.Name, p.Track) {
+				continue
+			}
+			version := track.VersionName
+			if version == "" && len(track.VersionCodes) > 0 {
+				codes := make([]string, 0, len(track.VersionCodes))
+				for _, code := range track.VersionCodes {
+					codes = append(codes, strings.Trim(string(code), "\\\""))
+				}
+				version = strings.Join(codes, ",")
+			}
+			entry := TrackStatus{Track: track.Name, Version: version, Status: track.Status}
+			if track.UserFraction != nil {
+				entry.Percentage = *track.UserFraction * 100
+			}
+			result.Tracks = append(result.Tracks, entry)
+		}
 	} else {
-		// Build a single-track entry from the track filter if provided.
-		if p.Track != "" {
-			result.Tracks = []TrackStatus{{Track: p.Track, Raw: combined}}
+		var versions []struct {
+			Platform    string `json:"platform"`
+			Version     string `json:"versionString"`
+			State       string `json:"state"`
+			CreatedDate string `json:"createdDate"`
+		}
+		if err := json.Unmarshal(response.Result, &versions); err != nil {
+			return NewFail("invalid_status_response", fmt.Sprintf("invalid App Store versions: %v", err), combined)
+		}
+		for _, version := range versions {
+			if p.Track != "" && !strings.EqualFold(version.Platform, p.Track) {
+				continue
+			}
+			result.Tracks = append(result.Tracks, TrackStatus{
+				Track: version.Platform, Version: version.Version, Status: version.State, Raw: version.CreatedDate,
+			})
 		}
 	}
-
 	return NewPass(result)
 }
 
