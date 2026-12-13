@@ -1,0 +1,47 @@
+# AGENTS.md — storesubmit
+
+App store submission CLI — uploads AAB/IPA, promotes tracks, staged rollout. Wraps the `appctl` and `adb` CLI tools with a scriptable JSON interface.
+
+## Workspace layout
+
+Multi-module Go workspace (`go.work`, Go 1.26.3) with a `replace` directive:
+
+```
+go.work                 # use ./cmd/storesubmit and ./pkg/storesubmit
+cmd/storesubmit/        # module github.com/dallaslabs/storesubmit/cmd — cobra CLI
+pkg/storesubmit/        # module github.com/dallaslabs/storesubmit/pkg — business logic, no external deps
+```
+
+- `cmd`'s go.mod replaces `github.com/dallaslabs/storesubmit/pkg` with `../../pkg/storesubmit`.
+- Only external dependency in the whole workspace: `github.com/spf13/cobra`.
+
+## Commands
+
+Use the Makefile at the repo root, not raw `go` at the root:
+
+```sh
+make build    # builds bin/storesubmit (from cmd/storesubmit)
+make install  # build + copy to ~/.local/bin/storesubmit
+make test     # go test in pkg/storesubmit and cmd/storesubmit
+make vet      # go vet on both modules
+make tidy     # go mod tidy in both modules
+make clean    # remove bin/ and go clean caches
+make help     # list targets
+```
+
+Note: unlike some sibling `*ctl` repos, the binary lands in `bin/storesubmit`, not the repo root.
+
+## cmd vs pkg boundaries
+
+- `cmd/storesubmit/main.go`: cobra commands (`upload`, `promote`, `rollout`, `status`, `diag`, `cheatsheet`), flag parsing, `emit()` output/exit-code handling.
+- `pkg/storesubmit/core.go`: envelope types (`Envelope`, `NewPass`, `NewFail`), all store operations — `Upload`, `Promote`, `Rollout`, `Status`, `Diag` — which shell out to `appctl` (and check `adb`) via `runCommand`.
+- New logic belongs in pkg; cmd only wires flags and formats.
+
+## Gotchas
+
+- JSON envelope: `--json` root flag; shape `{schema_version, verdict, result|error}` with error `{code, message, suggestion}`.
+- Exit codes are decided in `emit()`: 0 pass; 3 for `file_not_found`/`not_found`; 2 for `missing_app`/`missing_path`/`missing_tracks`/`invalid_percentage`; 1 otherwise. Adding new error codes means updating that mapping.
+- All real work is delegated to the `appctl` binary; `appctl` must be on PATH and configured. `diag` checks `adb` and `appctl`.
+- Env vars: `GOOGLE_APPLICATION_CREDENTIALS` (Play), `APPSTORE_CONNECT_API_KEY` / `APPSTORE_CONNECT_ISSUER_ID` / `APPSTORE_CONNECT_KEY_FILE` (App Store Connect).
+- `CheckTool` tries `<tool> version` then falls back to `--version`.
+- `status` output parsing tolerates raw/JSON-lines appctl output — keep parsers defensive.
