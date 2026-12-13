@@ -31,6 +31,13 @@ make help     # list targets
 
 Note: unlike some sibling `*ctl` repos, the binary lands in `bin/storesubmit`, not the repo root.
 
+## appctl integration
+
+- `history` and `diagnose` (alias `doctor`) are pass-throughs: all arguments go to `appctl`, stdout is appctl's envelope byte for byte, the exit code is appctl's (see README "Exit codes").
+- Other commands wrap appctl failures with `FailFrom` (pkg/storesubmit/appctl_error.go): `error.appctl_error` holds appctl's full error object, `error.exit_code` its exit code; `ExitCodeFor` maps an envelope to the process exit code. Never flatten an appctl error to a string.
+- `diag --app A` runs `appctl diagnose A` and embeds its envelope in `result.appctl_diagnose`; tool/env checks stay local.
+- appctl verdict `warn` with exit 0 is a success.
+
 ## cmd vs pkg boundaries
 
 - `cmd/storesubmit/main.go`: cobra commands (`upload`, `wait`, `submit`, `promote`, `rollout`, `status`, `diag`, `cheatsheet`), flag parsing, `emit()` output/exit-code handling.

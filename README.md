@@ -20,7 +20,9 @@ make install          # builds and copies to ~/.local/bin/storesubmit
 | `promote`    | Promote a Google Play release from one track to another |
 | `rollout`    | Set or halt a Google Play staged rollout percentage |
 | `status`     | Query current release status                  |
-| `diag`       | Check required tools and credentials          |
+| `diag`       | Check required tools and credentials; `--app A` adds `appctl diagnose A` |
+| `history`    | Pass-through to `appctl history` (merged publishing timeline); appctl envelope returned intact |
+| `diagnose`   | Pass-through to `appctl diagnose` (alias `doctor`); appctl envelope returned intact |
 | `cheatsheet` | Print quick-reference                         |
 
 ## Quick start
@@ -74,14 +76,28 @@ On failure:
 }
 ```
 
+When a failure comes from appctl, storesubmit keeps appctl's complete error object:
+`error.appctl_error` (code, category, hint, retryable, `next_actions`, `upstream`, exit_code),
+plus `error.appctl_code` and `error.exit_code`; `error.suggestion` is appctl's hint.
+`history` and `diagnose` print appctl's v2 envelope unchanged.
+
 ## Exit codes
+
+storesubmit uses appctl's exit codes so an agent can branch the same way on both tools.
 
 | Code | Meaning              |
 |------|----------------------|
 | 0    | Success              |
-| 1    | Failure              |
+| 1    | Failure (generic, or appctl/storesubmit could not run)  |
 | 2    | Usage / bad flags    |
-| 3    | File/resource not found |
+| 3    | File/resource/app not found |
+| 4    | Auth / credentials / permission (appctl) |
+| 5    | Precondition refused, failing diagnose checks (appctl) |
+| 6    | Upstream / transient, retryable (appctl) |
+| 7    | Partial result, e.g. one history source failed (`history` pass-through) |
+
+For `upload`, `promote`, `rollout`, `submit`, `wait`, `status`, `diag --app` a failure that carries
+appctl's exit code (2..7) exits with that code; storesubmit's own validation errors keep 1/2/3.
 
 ## Environment variables
 

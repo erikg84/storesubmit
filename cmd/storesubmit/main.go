@@ -43,25 +43,16 @@ func emit(env storesubmit.Envelope, asJSON bool) {
 			}
 		} else {
 			fmt.Fprintf(os.Stderr, "ERROR [%s]: %s\n", env.Error.Code, env.Error.Message)
+			if env.Error.AppctlCode != "" {
+				fmt.Fprintf(os.Stderr, "  appctl code: %s (exit %d); full error under --json: error.appctl_error\n", env.Error.AppctlCode, env.Error.ExitCode)
+			}
 			if env.Error.Suggestion != "" {
 				fmt.Fprintf(os.Stderr, "  hint: %s\n", env.Error.Suggestion)
 			}
 		}
 	}
 
-	if env.Verdict == "pass" {
-		os.Exit(exitOK)
-	}
-	// Distinguish not-found vs generic failure based on error code.
-	if env.Error != nil && (env.Error.Code == "file_not_found" || env.Error.Code == "not_found") {
-		os.Exit(exitNotFound)
-	}
-	if env.Error != nil && (env.Error.Code == "missing_app" || env.Error.Code == "missing_path" ||
-		env.Error.Code == "missing_tracks" || env.Error.Code == "invalid_percentage" ||
-		env.Error.Code == "missing_version" || env.Error.Code == "missing_build" || env.Error.Code == "missing_notes") {
-		os.Exit(exitUsage)
-	}
-	os.Exit(exitFail)
+	os.Exit(storesubmit.ExitCodeFor(env))
 }
 
 // printMap pretty-prints a flat map with indentation.
@@ -127,6 +118,8 @@ well-defined code: 0=success  1=fail  2=usage error  3=not-found.`,
 		newRolloutCmd(),
 		newStatusCmd(),
 		newDiagCmd(),
+		newHistoryCmd(),
+		newDiagnoseCmd(),
 		newCheatsheetCmd(),
 	)
 
@@ -459,6 +452,7 @@ Examples:
 // ─── diag ─────────────────────────────────────────────────────────────────────
 
 func newDiagCmd() *cobra.Command {
+	var app string
 	cmd := &cobra.Command{
 		Use:   "diag",
 		Short: "Check required tools and credentials",
@@ -469,9 +463,14 @@ ASC_ISSUER_ID, PLAY_KEY_FILE. Values are never printed.
 
 Examples:
   storesubmit diag
-  storesubmit diag --json`,
+  storesubmit diag --app weekend-playbook --json   # also runs: appctl diagnose weekend-playbook
+
+With --app, the app-level checks (store credentials, registry, store state,
+signing, age rating, ...) come from "appctl diagnose <app>"; its complete
+envelope is embedded as result.appctl_diagnose.envelope and a failing verdict
+makes diag fail with appctl's exit code.`,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			result := storesubmit.Diag()
+			result := storesubmit.DiagApp(app)
 
 			if jsonFlag {
 				var env storesubmit.Envelope
@@ -481,6 +480,17 @@ Examples:
 					env = storesubmit.NewFail("diag_failed",
 						"one or more required tools are missing",
 						"install missing tools and re-run: storesubmit diag")
+					if result.Appctl != nil && result.Appctl.Verdict == "fail" {
+						env = storesubmit.NewFail("diag_failed", "appctl diagnose reported failing checks",
+							"read result.appctl_diagnose.envelope: result.likely_causes and error.next_actions")
+						env.Error.ExitCode = result.Appctl.ExitCode
+						var inner struct {
+							Error json.RawMessage `json:"error"`
+						}
+						if json.Unmarshal(result.Appctl.Envelope, &inner) == nil {
+							env.Error.Appctl = inner.Error
+						}
+					}
 					// Embed the partial result even on failure.
 					raw, _ := json.Marshal(result)
 					env.Result = raw
@@ -488,10 +498,7 @@ Examples:
 				enc := json.NewEncoder(os.Stdout)
 				enc.SetIndent("", "  ")
 				_ = enc.Encode(env)
-				if result.AllOK {
-					os.Exit(exitOK)
-				}
-				os.Exit(exitFail)
+				os.Exit(storesubmit.ExitCodeFor(env))
 			}
 
 			// Human-readable output.
@@ -538,6 +545,7 @@ Examples:
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&app, "app", "", "also run `appctl diagnose <app>` for app-level checks")
 	return cmd
 }
 
@@ -652,4 +660,59 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(exitFail)
 	}
+}
+
+// ─── history / diagnose (appctl pass-through) ────────────────────────────────
+
+// passthroughCmd forwards every argument to `appctl <name>` and prints
+// appctl's envelope byte for byte. The exit code is appctl's own (0 ok,
+// 1 failure, 2 usage, 3 not found, 4 auth, 5 precondition, 6 retryable,
+// 7 partial).
+func passthroughCmd(name, short, long string, aliases ...string) *cobra.Command {
+	return &cobra.Command{
+		Use:                name + " [app] [appctl flags]",
+		Aliases:            aliases,
+		Short:              short,
+		Long:               long,
+		DisableFlagParsing: true,
+		Run: func(cmd *cobra.Command, args []string) {
+			for _, a := range args {
+				if a == "-h" || a == "--help" {
+					_ = cmd.Help()
+					return
+				}
+			}
+			raw, exit, fail := storesubmit.Passthrough(append([]string{name}, args...)...)
+			if fail != nil {
+				emit(*fail, true)
+				return
+			}
+			fmt.Println(strings.TrimRight(string(raw), "\n"))
+			os.Exit(exit)
+		},
+	}
+}
+
+func newHistoryCmd() *cobra.Command {
+	return passthroughCmd("history", "Publishing history timeline (appctl history)",
+		`Runs "appctl history" and returns appctl's v2 envelope unchanged: one merged,
+newest-first timeline from the App Store, Google Play and appctl's journal, with a
+summary of the last release per store, what is in flight and the last failure.
+The exit code is appctl's (7 = one source failed, partial result).
+
+Examples:
+  storesubmit history weekend-playbook
+  storesubmit history iss-spotter --store google --since 30d --limit 20`)
+}
+
+func newDiagnoseCmd() *cobra.Command {
+	return passthroughCmd("diagnose", "Diagnose publishing problems (appctl diagnose)",
+		`Runs "appctl diagnose" and returns appctl's v2 envelope unchanged: ordered
+read-only checks with ranked likely causes and next actions. The exit code is
+appctl's (5 precondition/failing checks, 4 auth).
+
+Examples:
+  storesubmit diagnose weekend-playbook
+  storesubmit diagnose iss-spotter --aab app.aab
+  storesubmit diagnose --from-error "<error text>"`, "doctor")
 }

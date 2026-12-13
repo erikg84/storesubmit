@@ -93,7 +93,7 @@ func Submit(p SubmitParams) Envelope {
 
 	out, combined, err := runRelease(args...)
 	if err != nil {
-		return NewFail("submit_failed", err.Error(), combined)
+		return FailFrom("submit_failed", err, combined)
 	}
 	return NewPass(SubmitResult{
 		App: alias, Version: p.Version, Build: p.Build, Mode: out.Mode, DryRun: p.DryRun,
@@ -146,6 +146,9 @@ func Wait(p WaitParams) Envelope {
 	full := append(append([]string{}, args...), "--output", "json")
 	stdout, stderr, runErr := runCommand("appctl", full...)
 	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	if ae := parseAppctlFailure(stdout, runErr); ae != nil {
+		return FailFrom("wait_failed", ae, combined)
+	}
 	if runErr != nil {
 		return NewFail("wait_failed", fmt.Sprintf("appctl builds wait failed: %v", runErr), combined)
 	}

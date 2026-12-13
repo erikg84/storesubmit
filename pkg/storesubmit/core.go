@@ -28,6 +28,12 @@ type ErrorDetail struct {
 	Code       string `json:"code"`
 	Message    string `json:"message"`
 	Suggestion string `json:"suggestion,omitempty"`
+	// AppctlCode, ExitCode and Appctl are set when the failure came from
+	// appctl: Appctl is appctl's complete error object (code, hint,
+	// next_actions, upstream, retryable...), passed through unchanged.
+	AppctlCode string          `json:"appctl_code,omitempty"`
+	ExitCode   int             `json:"exit_code,omitempty"`
+	Appctl     json.RawMessage `json:"appctl_error,omitempty"`
 }
 
 // NewPass builds a passing envelope around any result value.
@@ -103,6 +109,9 @@ func runRelease(args ...string) (out appctlOutcome, combined string, err error) 
 	full := append(append([]string{}, args...), "--output", "json")
 	stdout, stderr, runErr := runCommand("appctl", full...)
 	combined = strings.TrimSpace(stdout + "\n" + stderr)
+	if ae := parseAppctlFailure(stdout, runErr); ae != nil {
+		return out, combined, ae
+	}
 	if runErr != nil {
 		return out, combined, fmt.Errorf("appctl %s failed: %v", args[0], runErr)
 	}
@@ -116,7 +125,7 @@ func runRelease(args ...string) (out appctlOutcome, combined string, err error) 
 		out.Summary = strings.TrimSpace(stdout)
 		return out, combined, nil
 	}
-	if env.Verdict != "pass" {
+	if env.Verdict != "pass" && env.Verdict != "warn" { // warn = success with warnings
 		msg := fmt.Sprintf("appctl %s returned verdict %q", args[0], env.Verdict)
 		if env.Error != nil && env.Error.Message != "" {
 			msg = env.Error.Message
@@ -248,7 +257,7 @@ func Upload(p UploadParams) Envelope {
 
 	out, combined, err := runRelease(args...)
 	if err != nil {
-		return NewFail("upload_failed", err.Error(), combined)
+		return FailFrom("upload_failed", err, combined)
 	}
 	return NewPass(UploadResult{
 		App:        p.App,
@@ -332,7 +341,7 @@ func Promote(p PromoteParams) Envelope {
 
 	out, combined, err := runRelease(args...)
 	if err != nil {
-		return NewFail("promote_failed", err.Error(), combined)
+		return FailFrom("promote_failed", err, combined)
 	}
 	return NewPass(PromoteResult{
 		App:       p.App,
@@ -421,7 +430,7 @@ func Rollout(p RolloutParams) Envelope {
 
 	out, combined, err := runRelease(args...)
 	if err != nil {
-		return NewFail("rollout_failed", err.Error(), combined)
+		return FailFrom("rollout_failed", err, combined)
 	}
 	return NewPass(RolloutResult{
 		App:        p.App,
@@ -539,6 +548,9 @@ func Status(p StatusParams) Envelope {
 	}
 	stdout, stderr, err := runCommand("appctl", subcommand, app, "--output", "json")
 	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	if ae := parseAppctlFailure(stdout, err); ae != nil {
+		return FailFrom("status_failed", ae, combined)
+	}
 	if err != nil {
 		return NewFail("status_failed", fmt.Sprintf("appctl %s failed: %v", subcommand, err), combined)
 	}
@@ -551,7 +563,7 @@ func Status(p StatusParams) Envelope {
 		return NewFail("invalid_status_response",
 			fmt.Sprintf("invalid JSON from appctl %s: %v", subcommand, err), combined)
 	}
-	if response.Verdict != "pass" {
+	if response.Verdict != "pass" && response.Verdict != "warn" {
 		message := fmt.Sprintf("appctl %s returned verdict %q", subcommand, response.Verdict)
 		if response.Error != nil && response.Error.Message != "" {
 			message = response.Error.Message
@@ -631,6 +643,16 @@ type DiagResult struct {
 	AllOK bool `json:"all_ok"`
 	// EnvOK is true when every variable below is set (and its file readable).
 	EnvOK bool `json:"env_ok"`
+	// Appctl is `appctl diagnose` (verdict, exit code and appctl's complete
+	// envelope), present when an app was given: it holds the app-level checks.
+	Appctl *AppctlDiagnose `json:"appctl_diagnose,omitempty"`
+}
+
+// AppctlDiagnose is the outcome of `appctl diagnose` embedded in diag.
+type AppctlDiagnose struct {
+	Verdict  string          `json:"verdict"`
+	ExitCode int             `json:"exit_code"`
+	Envelope json.RawMessage `json:"envelope"`
 }
 
 // envHints maps the variable names appctl actually reads to a hint.
@@ -645,7 +667,12 @@ var envHints = map[string]string{
 var envOrder = []string{"ASC_KEY_FILE", "ASC_KEY_ID", "ASC_ISSUER_ID", "PLAY_KEY_FILE"}
 
 // Diag checks all required tools and the environment variables appctl uses.
-func Diag() DiagResult {
+func Diag() DiagResult { return DiagApp("") }
+
+// DiagApp is Diag plus, when app is not empty, `appctl diagnose <app>` for
+// the app-level checks (credentials with the stores, registry, store state,
+// signing). The tool and environment checks stay storesubmit's own.
+func DiagApp(app string) DiagResult {
 	xcrun := CheckTool("xcrun")
 	xcrun.Optional = true // only Apple uploads need it
 	tools := []ToolCheck{
@@ -681,5 +708,22 @@ func Diag() DiagResult {
 		}
 	}
 
-	return DiagResult{Tools: tools, Env: envChecks, AllOK: allOK, EnvOK: envOK}
+	res := DiagResult{Tools: tools, Env: envChecks, AllOK: allOK, EnvOK: envOK}
+	if app != "" {
+		raw, exit, fail := Passthrough("diagnose", app)
+		if fail != nil {
+			res.AllOK = false
+			res.Appctl = &AppctlDiagnose{Verdict: "unavailable", ExitCode: exit}
+			return res
+		}
+		var v struct {
+			Verdict string `json:"verdict"`
+		}
+		_ = json.Unmarshal(raw, &v)
+		res.Appctl = &AppctlDiagnose{Verdict: v.Verdict, ExitCode: exit, Envelope: raw}
+		if v.Verdict == "fail" {
+			res.AllOK = false
+		}
+	}
+	return res
 }

@@ -6,12 +6,17 @@
 
 ### Added
 
+- `history` and `diagnose` (alias `doctor`) pass-through commands: appctl's envelope and exit code are returned unchanged.
+- `diag --app A` also runs `appctl diagnose A` and embeds its envelope (`result.appctl_diagnose`).
+- Failures that come from appctl keep its rich error (`error.appctl_error`, `error.appctl_code`, `error.exit_code`; `suggestion` is appctl's hint) and the process exits with appctl's code (2..7). Exit codes documented in the README.
+
 - `submit` (App Store review: What's New, build attach, export compliance, phased release, review submission) and `wait` (poll until the uploaded build is VALID), wrapping the new `appctl submit` / `appctl builds wait`.
 - `upload` now works end to end through `appctl upload`: Google Play `--status`, `--notes`, `--notes-file`, `--notes-lang`; Apple `--validate-only`. Results carry appctl's `mode`, summary and `details`.
 - `diag` lists `xcrun` as an optional tool and reports `env_ok` plus a per-file `file_ok`.
 
 ### Changed
 
+- appctl verdict `warn` with exit 0 is treated as success (it used to be reported as a failure).
 - Real runs pass `--yes` to appctl (its store-changing commands are dry unless `--yes`); `--dry-run` passes `--dry-run`. `promote` and `rollout` call appctl with JSON output.
 - `diag` checks the variables appctl really reads (`ASC_KEY_FILE`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, `PLAY_KEY_FILE`) instead of the stale `GOOGLE_APPLICATION_CREDENTIALS` / `APPSTORE_CONNECT_*`; values are never printed.
 - `rollout` rejects a percentage of 0 (valid range is above 0 up to 100; `--halt` stops a rollout). `promote` and `rollout` refuse `--store apple`.
