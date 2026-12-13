@@ -53,6 +53,8 @@ type ToolCheck struct {
 	Available bool   `json:"available"`
 	Path      string `json:"path,omitempty"`
 	Version   string `json:"version,omitempty"`
+	// Optional tools are reported but never make diag fail.
+	Optional bool `json:"optional,omitempty"`
 }
 
 // CheckTool probes a single binary.
@@ -85,27 +87,92 @@ func runCommand(name string, args ...string) (stdout, stderr string, err error) 
 	return strings.TrimSpace(outBuf.String()), strings.TrimSpace(errBuf.String()), err
 }
 
+// ─── appctl helpers ──────────────────────────────────────────────────────────
+
+// appctlOutcome is the {mode, summary, details} result appctl's release
+// commands (upload, promote, rollout, submit) return in their JSON envelope.
+type appctlOutcome struct {
+	Mode    string          `json:"mode"`
+	Summary string          `json:"summary"`
+	Details json.RawMessage `json:"details"`
+}
+
+// runRelease runs `appctl <args> --output json` and decodes the envelope.
+// combined is the raw stdout+stderr, used as the failure suggestion.
+func runRelease(args ...string) (out appctlOutcome, combined string, err error) {
+	full := append(append([]string{}, args...), "--output", "json")
+	stdout, stderr, runErr := runCommand("appctl", full...)
+	combined = strings.TrimSpace(stdout + "\n" + stderr)
+	if runErr != nil {
+		return out, combined, fmt.Errorf("appctl %s failed: %v", args[0], runErr)
+	}
+	var env struct {
+		Verdict string          `json:"verdict"`
+		Result  json.RawMessage `json:"result"`
+		Error   *ErrorDetail    `json:"error"`
+	}
+	if jsonErr := json.Unmarshal([]byte(stdout), &env); jsonErr != nil {
+		// Older appctl builds print plain text; keep it as the summary.
+		out.Summary = strings.TrimSpace(stdout)
+		return out, combined, nil
+	}
+	if env.Verdict != "pass" {
+		msg := fmt.Sprintf("appctl %s returned verdict %q", args[0], env.Verdict)
+		if env.Error != nil && env.Error.Message != "" {
+			msg = env.Error.Message
+		}
+		return out, combined, fmt.Errorf("%s", msg)
+	}
+	_ = json.Unmarshal(env.Result, &out)
+	return out, combined, nil
+}
+
+// lookupAlias maps an alias, Play package, ASC id or bundle id to the appctl
+// alias. found is false when appctl does not know the app (the input is returned).
+func lookupAlias(app, store string) (alias string, found bool, err error) {
+	return findStatusApp(app, store)
+}
+
+func normalizeStore(store string) string {
+	switch strings.ToLower(strings.TrimSpace(store)) {
+	case "android", "play":
+		return "google"
+	case "ios", "app-store":
+		return "apple"
+	}
+	return strings.ToLower(strings.TrimSpace(store))
+}
+
 // ─── Upload ──────────────────────────────────────────────────────────────────
 
 // UploadParams holds parameters for the upload command.
 type UploadParams struct {
-	Path    string // path to .aab or .ipa file
-	App     string // application ID / bundle ID
-	Track   string // e.g. "internal", "alpha", "beta", "production"
-	Store   string // "google" | "apple" (inferred from file extension if empty)
-	DryRun  bool
+	Path      string // path to .aab or .ipa file
+	App       string // alias, Play package or bundle ID
+	Track     string // "internal" | "alpha" | "beta" | "production" (Google only)
+	Store     string // "google" | "apple" (inferred from file extension if empty)
+	Status    string // Google release status: draft | completed (appctl default per track)
+	Notes     string // Google release notes text
+	NotesFile string // Google release notes file
+	NotesLang string // Google release notes language (default en-US)
+	// ValidateOnly asks Apple to validate the IPA instead of delivering it.
+	ValidateOnly bool
+	// DryRun checks locally and sends nothing that changes a store. When false
+	// the upload is real: storesubmit passes --yes to appctl.
+	DryRun bool
 }
 
 // UploadResult is the structured result for an upload.
 type UploadResult struct {
-	App       string    `json:"app"`
-	File      string    `json:"file"`
-	Store     string    `json:"store"`
-	Track     string    `json:"track"`
-	VersionCode string  `json:"version_code,omitempty"`
-	UploadedAt string   `json:"uploaded_at"`
-	DryRun    bool      `json:"dry_run"`
-	Output    string    `json:"output,omitempty"`
+	App        string          `json:"app"`
+	File       string          `json:"file"`
+	Store      string          `json:"store"`
+	Track      string          `json:"track"`
+	Mode       string          `json:"mode,omitempty"`
+	UploadedAt string          `json:"uploaded_at"`
+	DryRun     bool            `json:"dry_run"`
+	Output     string          `json:"output,omitempty"`
+	Details    json.RawMessage `json:"details,omitempty"`
 }
 
 // Upload uploads an AAB or IPA to the appropriate app store via appctl.
@@ -122,55 +189,87 @@ func Upload(p UploadParams) Envelope {
 	}
 
 	ext := strings.ToLower(filepath.Ext(abs))
-	store := p.Store
+	store := normalizeStore(p.Store)
 	if store == "" {
 		switch ext {
-		case ".aab", ".apk":
+		case ".aab":
 			store = "google"
 		case ".ipa":
 			store = "apple"
 		default:
 			return NewFail("unknown_format", fmt.Sprintf("unrecognised file extension: %s", ext),
-				"provide a .aab, .apk, or .ipa file")
+				"provide a .aab or .ipa file (appctl does not upload .apk)")
 		}
+	}
+	if store != "google" && store != "apple" {
+		return NewFail("invalid_store", fmt.Sprintf("unsupported store %q", p.Store), "use google or apple")
 	}
 
 	track := p.Track
 	if track == "" {
 		track = "internal"
 	}
-
 	if p.App == "" {
-		return NewFail("missing_app", "no app identifier provided", "pass --app com.example.myapp")
+		return NewFail("missing_app", "no app identifier provided", "pass --app <alias, package, or bundle id>")
 	}
 
-	args := []string{"upload",
-		"--app", p.App,
-		"--file", abs,
-		"--track", track,
-		"--store", store,
+	args := []string{"upload", "--file", abs, "--store", store}
+	if store == "google" {
+		args = append(args, "--app", p.App, "--track", track)
+		if p.Status != "" {
+			args = append(args, "--status", p.Status)
+		}
+		if p.Notes != "" {
+			args = append(args, "--notes", p.Notes)
+		}
+		if p.NotesFile != "" {
+			args = append(args, "--notes-file", p.NotesFile)
+		}
+		if p.NotesLang != "" {
+			args = append(args, "--notes-lang", p.NotesLang)
+		}
+	} else {
+		alias, found, err := lookupAlias(p.App, "apple")
+		if err != nil {
+			return NewFail("upload_failed", err.Error(), "check appctl apps --output json")
+		}
+		if found {
+			args = append(args, "--app", alias)
+		}
+		if p.ValidateOnly {
+			args = append(args, "--validate-only")
+		}
 	}
 	if p.DryRun {
 		args = append(args, "--dry-run")
+	} else {
+		args = append(args, "--yes")
 	}
 
-	stdout, stderr, err := runCommand("appctl", args...)
-	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	out, combined, err := runRelease(args...)
 	if err != nil {
-		return NewFail("upload_failed",
-			fmt.Sprintf("appctl upload failed: %v", err),
-			combined)
+		return NewFail("upload_failed", err.Error(), combined)
 	}
-
 	return NewPass(UploadResult{
 		App:        p.App,
 		File:       abs,
 		Store:      store,
 		Track:      track,
+		Mode:       out.Mode,
 		UploadedAt: time.Now().UTC().Format(time.RFC3339),
 		DryRun:     p.DryRun,
-		Output:     combined,
+		Output:     firstNonEmpty(out.Summary, combined),
+		Details:    out.Details,
 	})
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // ─── Promote ─────────────────────────────────────────────────────────────────
@@ -181,20 +280,23 @@ type PromoteParams struct {
 	FromTrack string
 	ToTrack   string
 	Store     string
-	DryRun    bool
+	Status    string // draft | completed (appctl default per destination track)
+	DryRun    bool   // validate only; otherwise --yes is passed and the promotion commits
 }
 
 // PromoteResult is the structured result for a promote operation.
 type PromoteResult struct {
-	App       string `json:"app"`
-	Store     string `json:"store"`
-	FromTrack string `json:"from_track"`
-	ToTrack   string `json:"to_track"`
-	DryRun    bool   `json:"dry_run"`
-	Output    string `json:"output,omitempty"`
+	App       string          `json:"app"`
+	Store     string          `json:"store"`
+	FromTrack string          `json:"from_track"`
+	ToTrack   string          `json:"to_track"`
+	Mode      string          `json:"mode,omitempty"`
+	DryRun    bool            `json:"dry_run"`
+	Output    string          `json:"output,omitempty"`
+	Details   json.RawMessage `json:"details,omitempty"`
 }
 
-// Promote moves a build from one track to another via appctl.
+// Promote copies the latest release of one Google Play track to another via appctl.
 func Promote(p PromoteParams) Envelope {
 	if p.App == "" {
 		return NewFail("missing_app", "no app identifier provided", "pass --app com.example.myapp")
@@ -204,9 +306,13 @@ func Promote(p PromoteParams) Envelope {
 			"example: --from internal --to alpha")
 	}
 
-	store := p.Store
+	store := normalizeStore(p.Store)
 	if store == "" {
 		store = "google"
+	}
+	if store != "google" {
+		return NewFail("invalid_store", fmt.Sprintf("promote only applies to google, got %q", p.Store),
+			"App Store releases are sent with: storesubmit submit")
 	}
 
 	args := []string{"promote",
@@ -215,25 +321,28 @@ func Promote(p PromoteParams) Envelope {
 		"--to", p.ToTrack,
 		"--store", store,
 	}
+	if p.Status != "" {
+		args = append(args, "--status", p.Status)
+	}
 	if p.DryRun {
 		args = append(args, "--dry-run")
+	} else {
+		args = append(args, "--yes")
 	}
 
-	stdout, stderr, err := runCommand("appctl", args...)
-	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	out, combined, err := runRelease(args...)
 	if err != nil {
-		return NewFail("promote_failed",
-			fmt.Sprintf("appctl promote failed: %v", err),
-			combined)
+		return NewFail("promote_failed", err.Error(), combined)
 	}
-
 	return NewPass(PromoteResult{
 		App:       p.App,
 		Store:     store,
 		FromTrack: p.FromTrack,
 		ToTrack:   p.ToTrack,
+		Mode:      out.Mode,
 		DryRun:    p.DryRun,
-		Output:    combined,
+		Output:    firstNonEmpty(out.Summary, combined),
+		Details:   out.Details,
 	})
 }
 
@@ -244,20 +353,22 @@ type RolloutParams struct {
 	App        string
 	Track      string
 	Store      string
-	Percentage float64 // 0–100
+	Percentage float64 // (0, 100]; 100 completes the rollout
 	Halt       bool    // if true, halt the current rollout
-	DryRun     bool
+	DryRun     bool    // validate only; otherwise --yes is passed and the change commits
 }
 
 // RolloutResult is the structured result for a rollout operation.
 type RolloutResult struct {
-	App        string  `json:"app"`
-	Store      string  `json:"store"`
-	Track      string  `json:"track"`
-	Percentage float64 `json:"percentage"`
-	Halted     bool    `json:"halted"`
-	DryRun     bool    `json:"dry_run"`
-	Output     string  `json:"output,omitempty"`
+	App        string          `json:"app"`
+	Store      string          `json:"store"`
+	Track      string          `json:"track"`
+	Percentage float64         `json:"percentage"`
+	Halted     bool            `json:"halted"`
+	Mode       string          `json:"mode,omitempty"`
+	DryRun     bool            `json:"dry_run"`
+	Output     string          `json:"output,omitempty"`
+	Details    json.RawMessage `json:"details,omitempty"`
 }
 
 // Rollout sets or halts a staged rollout percentage via appctl.
@@ -270,16 +381,20 @@ func Rollout(p RolloutParams) Envelope {
 	if track == "" {
 		track = "production"
 	}
-	store := p.Store
+	store := normalizeStore(p.Store)
 	if store == "" {
 		store = "google"
 	}
+	if store != "google" {
+		return NewFail("invalid_store", fmt.Sprintf("rollout only applies to google, got %q", p.Store),
+			"App Store phased release is enabled with: storesubmit submit --phased-release")
+	}
 
 	if !p.Halt {
-		if p.Percentage < 0 || p.Percentage > 100 {
+		if p.Percentage <= 0 || p.Percentage > 100 {
 			return NewFail("invalid_percentage",
-				fmt.Sprintf("percentage %.1f is out of range [0, 100]", p.Percentage),
-				"use a value between 0 and 100")
+				fmt.Sprintf("percentage %.1f is out of range (0, 100]", p.Percentage),
+				"use a value above 0 and up to 100, or --halt")
 		}
 	}
 
@@ -300,24 +415,24 @@ func Rollout(p RolloutParams) Envelope {
 	}
 	if p.DryRun {
 		args = append(args, "--dry-run")
+	} else {
+		args = append(args, "--yes")
 	}
 
-	stdout, stderr, err := runCommand("appctl", args...)
-	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	out, combined, err := runRelease(args...)
 	if err != nil {
-		return NewFail("rollout_failed",
-			fmt.Sprintf("appctl rollout failed: %v", err),
-			combined)
+		return NewFail("rollout_failed", err.Error(), combined)
 	}
-
 	return NewPass(RolloutResult{
 		App:        p.App,
 		Store:      store,
 		Track:      track,
 		Percentage: p.Percentage,
 		Halted:     p.Halt,
+		Mode:       out.Mode,
 		DryRun:     p.DryRun,
-		Output:     combined,
+		Output:     firstNonEmpty(out.Summary, combined),
+		Details:    out.Details,
 	})
 }
 
@@ -355,11 +470,12 @@ type appctlStatusApp struct {
 	BundleID    string `json:"bundleId"`
 }
 
-// resolveStatusApp maps store identifiers to the alias expected by appctl.
-func resolveStatusApp(app, store string) (string, error) {
+// findStatusApp maps store identifiers to the alias expected by appctl; found
+// is false (and app returned unchanged) when appctl's registry does not know it.
+func findStatusApp(app, store string) (string, bool, error) {
 	stdout, stderr, err := runCommand("appctl", "apps", "--output", "json")
 	if err != nil {
-		return "", fmt.Errorf("appctl apps failed: %w: %s", err, strings.TrimSpace(stderr))
+		return "", false, fmt.Errorf("appctl apps failed: %w: %s", err, strings.TrimSpace(stderr))
 	}
 	var response struct {
 		Verdict string          `json:"verdict"`
@@ -367,32 +483,38 @@ func resolveStatusApp(app, store string) (string, error) {
 		Error   *ErrorDetail    `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &response); err != nil {
-		return "", fmt.Errorf("invalid JSON from appctl apps: %w", err)
+		return "", false, fmt.Errorf("invalid JSON from appctl apps: %w", err)
 	}
 	if response.Verdict != "pass" {
 		if response.Error != nil && response.Error.Message != "" {
-			return "", fmt.Errorf("appctl apps failed: %s", response.Error.Message)
+			return "", false, fmt.Errorf("appctl apps failed: %s", response.Error.Message)
 		}
-		return "", fmt.Errorf("appctl apps returned verdict %q", response.Verdict)
+		return "", false, fmt.Errorf("appctl apps returned verdict %q", response.Verdict)
 	}
 	var apps []appctlStatusApp
 	if err := json.Unmarshal(response.Result, &apps); err != nil {
-		return "", fmt.Errorf("invalid app registry from appctl: %w", err)
+		return "", false, fmt.Errorf("invalid app registry from appctl: %w", err)
 	}
 	for _, configured := range apps {
 		if strings.EqualFold(configured.Alias, app) {
-			return configured.Alias, nil
+			return configured.Alias, true, nil
 		}
 		if store == "google" && strings.EqualFold(configured.PlayPackage, app) {
-			return configured.Alias, nil
+			return configured.Alias, true, nil
 		}
 		if store == "apple" && (strings.EqualFold(configured.ASCID, app) ||
 			strings.EqualFold(configured.IOSBundle, app) ||
 			strings.EqualFold(configured.BundleID, app)) {
-			return configured.Alias, nil
+			return configured.Alias, true, nil
 		}
 	}
-	return app, nil
+	return app, false, nil
+}
+
+// resolveStatusApp is findStatusApp without the found flag.
+func resolveStatusApp(app, store string) (string, error) {
+	alias, _, err := findStatusApp(app, store)
+	return alias, err
 }
 
 // Status queries Google Play tracks or App Store versions through supported appctl commands.
@@ -490,57 +612,74 @@ func Status(p StatusParams) Envelope {
 
 // ─── Diag ────────────────────────────────────────────────────────────────────
 
-// EnvCheck reports whether a required environment variable is set.
+// EnvCheck reports whether an environment variable appctl reads is set. The
+// value is never reported. For *_FILE variables FileOK says whether the path
+// (set, or appctl's default when unset is NOT checked) points to a readable file.
 type EnvCheck struct {
 	Name    string `json:"name"`
 	Present bool   `json:"present"`
+	FileOK  *bool  `json:"file_ok,omitempty"`
 	Hint    string `json:"hint,omitempty"`
 }
 
 // DiagResult is the structured result for the diag command.
 type DiagResult struct {
-	Tools  []ToolCheck `json:"tools"`
-	Env    []EnvCheck  `json:"env"`
-	AllOK  bool        `json:"all_ok"`
+	Tools []ToolCheck `json:"tools"`
+	Env   []EnvCheck  `json:"env"`
+	// AllOK is true when every required tool is available. Environment
+	// variables are reported but do not fail it: appctl has defaults for them.
+	AllOK bool `json:"all_ok"`
+	// EnvOK is true when every variable below is set (and its file readable).
+	EnvOK bool `json:"env_ok"`
 }
 
-// envHints maps env var names to human-readable hints.
+// envHints maps the variable names appctl actually reads to a hint.
 var envHints = map[string]string{
-	"GOOGLE_APPLICATION_CREDENTIALS": "path to Google service-account JSON (Play Store uploads)",
-	"APPSTORE_CONNECT_API_KEY":        "App Store Connect API key ID (Apple uploads)",
-	"APPSTORE_CONNECT_ISSUER_ID":      "App Store Connect issuer UUID (Apple uploads)",
-	"APPSTORE_CONNECT_KEY_FILE":       "path to App Store Connect .p8 private key file",
+	"ASC_KEY_FILE":  "path to the App Store Connect .p8 key (uploads, submit, builds wait); appctl default: ~/Downloads/AuthKey_<id>.p8",
+	"ASC_KEY_ID":    "App Store Connect API key ID; also passed to xcrun altool for IPA uploads",
+	"ASC_ISSUER_ID": "App Store Connect issuer UUID",
+	"PLAY_KEY_FILE": "path to the Google Play service-account JSON; appctl default: ~/Downloads/play-service-account.json",
 }
 
-// Diag checks all required tools and environment variables.
+// envOrder is the stable order diag reports variables in.
+var envOrder = []string{"ASC_KEY_FILE", "ASC_KEY_ID", "ASC_ISSUER_ID", "PLAY_KEY_FILE"}
+
+// Diag checks all required tools and the environment variables appctl uses.
 func Diag() DiagResult {
+	xcrun := CheckTool("xcrun")
+	xcrun.Optional = true // only Apple uploads need it
 	tools := []ToolCheck{
 		CheckTool("adb"),
 		CheckTool("appctl"),
+		xcrun,
 	}
 
-	envVars := []string{
-		"GOOGLE_APPLICATION_CREDENTIALS",
-		"APPSTORE_CONNECT_API_KEY",
-		"APPSTORE_CONNECT_ISSUER_ID",
-		"APPSTORE_CONNECT_KEY_FILE",
-	}
-
-	envChecks := make([]EnvCheck, 0, len(envVars))
-	for _, name := range envVars {
+	envChecks := make([]EnvCheck, 0, len(envOrder))
+	envOK := true
+	for _, name := range envOrder {
 		val := os.Getenv(name)
 		ec := EnvCheck{Name: name, Present: val != "", Hint: envHints[name]}
+		if !ec.Present {
+			envOK = false
+		}
+		if strings.HasSuffix(name, "_FILE") && ec.Present {
+			info, err := os.Stat(val)
+			ok := err == nil && !info.IsDir()
+			ec.FileOK = &ok
+			if !ok {
+				envOK = false
+			}
+		}
 		envChecks = append(envChecks, ec)
 	}
 
 	allOK := true
 	for _, t := range tools {
-		if !t.Available {
+		if !t.Available && !t.Optional {
 			allOK = false
 			break
 		}
 	}
 
-	return DiagResult{Tools: tools, Env: envChecks, AllOK: allOK}
+	return DiagResult{Tools: tools, Env: envChecks, AllOK: allOK, EnvOK: envOK}
 }
-

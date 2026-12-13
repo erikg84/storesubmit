@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/dallaslabs/storesubmit/pkg"
 	"github.com/spf13/cobra"
@@ -56,7 +57,8 @@ func emit(env storesubmit.Envelope, asJSON bool) {
 		os.Exit(exitNotFound)
 	}
 	if env.Error != nil && (env.Error.Code == "missing_app" || env.Error.Code == "missing_path" ||
-		env.Error.Code == "missing_tracks" || env.Error.Code == "invalid_percentage") {
+		env.Error.Code == "missing_tracks" || env.Error.Code == "invalid_percentage" ||
+		env.Error.Code == "missing_version" || env.Error.Code == "missing_build" || env.Error.Code == "missing_notes") {
 		os.Exit(exitUsage)
 	}
 	os.Exit(exitFail)
@@ -102,9 +104,12 @@ var jsonFlag bool
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "storesubmit",
-		Short: "App store submission — upload AAB/IPA, promote tracks, staged rollout",
+		Short: "App store release — upload AAB/IPA, wait, submit, promote tracks, staged rollout",
 		Long: `storesubmit wraps appctl and adb to provide a structured, scriptable interface
-for Google Play and Apple App Store submission workflows.
+for Google Play and Apple App Store release workflows.
+
+Every command that changes a store is real unless --dry-run is given (storesubmit
+passes --yes to appctl); --dry-run only validates and prints the plan.
 
 Every command supports --json for machine-readable output and exits with a
 well-defined code: 0=success  1=fail  2=usage error  3=not-found.`,
@@ -116,6 +121,8 @@ well-defined code: 0=success  1=fail  2=usage error  3=not-found.`,
 
 	root.AddCommand(
 		newUploadCmd(),
+		newWaitCmd(),
+		newSubmitCmd(),
 		newPromoteCmd(),
 		newRolloutCmd(),
 		newStatusCmd(),
@@ -130,11 +137,16 @@ well-defined code: 0=success  1=fail  2=usage error  3=not-found.`,
 
 func newUploadCmd() *cobra.Command {
 	var (
-		path   string
-		app    string
-		track  string
-		store  string
-		dryRun bool
+		path         string
+		app          string
+		track        string
+		store        string
+		status       string
+		notes        string
+		notesFile    string
+		notesLang    string
+		validateOnly bool
+		dryRun       bool
 	)
 
 	cmd := &cobra.Command{
@@ -144,11 +156,20 @@ func newUploadCmd() *cobra.Command {
 Google Play Store or Apple App Store via appctl.
 
 The store is inferred from the file extension unless --store is provided.
-Default track: internal.
+Default track: internal (Google Play only).
+
+Google Play: the bundle is uploaded to a track as one release and the edit is
+committed. --status draft|completed (default completed; draft on production),
+--notes/--notes-file/--notes-lang set the release notes.
+Apple: the IPA is delivered with xcrun altool; afterwards run
+'storesubmit wait' and 'storesubmit submit'. --validate-only asks Apple to
+validate the IPA without delivering it.
+--dry-run validates locally and sends nothing.
 
 Examples:
   storesubmit upload --app com.example.app --path app-release.aab
-  storesubmit upload --app com.example.app --path MyApp.ipa --store apple --track testflight
+  storesubmit upload --app venus --path MyApp.ipa --store apple
+  storesubmit upload --app com.example.app --path app.aab --notes-file notes.txt --status draft
   storesubmit upload --app com.example.app --path app.aab --track beta --json`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if path == "" {
@@ -158,11 +179,16 @@ Examples:
 				usageError(cmd, "--app is required")
 			}
 			env := storesubmit.Upload(storesubmit.UploadParams{
-				Path:   path,
-				App:    app,
-				Track:  track,
-				Store:  store,
-				DryRun: dryRun,
+				Path:         path,
+				App:          app,
+				Track:        track,
+				Store:        store,
+				Status:       status,
+				Notes:        notes,
+				NotesFile:    notesFile,
+				NotesLang:    notesLang,
+				ValidateOnly: validateOnly,
+				DryRun:       dryRun,
 			})
 			emit(env, jsonFlag)
 			return nil
@@ -171,9 +197,14 @@ Examples:
 
 	cmd.Flags().StringVar(&path, "path", "", "path to .aab or .ipa file (required)")
 	cmd.Flags().StringVar(&app, "app", "", "app/bundle ID, e.g. com.example.myapp (required)")
-	cmd.Flags().StringVar(&track, "track", "internal", "release track: internal|alpha|beta|production|testflight")
+	cmd.Flags().StringVar(&track, "track", "internal", "Google Play track: internal|alpha|beta|production")
 	cmd.Flags().StringVar(&store, "store", "", "store: google|apple (auto-detected from file extension)")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "validate without actually uploading")
+	cmd.Flags().StringVar(&status, "status", "", "Google Play release status: draft|completed")
+	cmd.Flags().StringVar(&notes, "notes", "", "Google Play release notes text (max 500 chars)")
+	cmd.Flags().StringVar(&notesFile, "notes-file", "", "Google Play release notes file")
+	cmd.Flags().StringVar(&notesLang, "notes-lang", "", "release notes language (default en-US)")
+	cmd.Flags().BoolVar(&validateOnly, "validate-only", false, "Apple: validate the IPA with Apple instead of uploading")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "validate locally without uploading anything")
 
 	return cmd
 }
@@ -186,6 +217,7 @@ func newPromoteCmd() *cobra.Command {
 		from   string
 		to     string
 		store  string
+		status string
 		dryRun bool
 	)
 
@@ -209,6 +241,7 @@ Examples:
 				FromTrack: from,
 				ToTrack:   to,
 				Store:     store,
+				Status:    status,
 				DryRun:    dryRun,
 			})
 			emit(env, jsonFlag)
@@ -219,7 +252,8 @@ Examples:
 	cmd.Flags().StringVar(&app, "app", "", "app/bundle ID (required)")
 	cmd.Flags().StringVar(&from, "from", "", "source track (required)")
 	cmd.Flags().StringVar(&to, "to", "", "destination track (required)")
-	cmd.Flags().StringVar(&store, "store", "google", "store: google|apple")
+	cmd.Flags().StringVar(&store, "store", "google", "store: google (only Google Play has tracks)")
+	cmd.Flags().StringVar(&status, "status", "", "release status on the destination: draft|completed")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "validate without actually promoting")
 
 	return cmd
@@ -270,9 +304,115 @@ Examples:
 	cmd.Flags().StringVar(&app, "app", "", "app/bundle ID (required)")
 	cmd.Flags().StringVar(&track, "track", "production", "release track")
 	cmd.Flags().StringVar(&store, "store", "google", "store: google|apple")
-	cmd.Flags().Float64Var(&percentage, "percentage", 0, "rollout percentage 0–100")
+	cmd.Flags().Float64Var(&percentage, "percentage", 0, "rollout percentage, above 0 up to 100 (100 completes the rollout)")
 	cmd.Flags().BoolVar(&halt, "halt", false, "halt the current staged rollout")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "validate without making changes")
+
+	return cmd
+}
+
+// ─── wait ─────────────────────────────────────────────────────────────────────
+
+func newWaitCmd() *cobra.Command {
+	var (
+		app      string
+		version  string
+		build    string
+		timeout  time.Duration
+		interval time.Duration
+	)
+
+	cmd := &cobra.Command{
+		Use:   "wait",
+		Short: "Wait until App Store Connect finished processing an uploaded build",
+		Long: `Poll App Store Connect (via appctl builds wait) until the uploaded build has
+processingState VALID. A build that is not listed yet is waited for too. Fails
+when processing ends FAILED/INVALID or --timeout expires. Read-only.
+
+Examples:
+  storesubmit wait --app venus --version 2.4.0 --build 17
+  storesubmit wait --app venus --version 2.4.0 --build 17 --timeout 45m --json`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if app == "" {
+				usageError(cmd, "--app is required")
+			}
+			if version == "" || build == "" {
+				usageError(cmd, "--version and --build are required")
+			}
+			env := storesubmit.Wait(storesubmit.WaitParams{App: app, Version: version, Build: build, Timeout: timeout, Interval: interval})
+			emit(env, jsonFlag)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&app, "app", "", "app alias or App Store Connect id (required)")
+	cmd.Flags().StringVar(&version, "version", "", "marketing version, e.g. 2.4.0 (required)")
+	cmd.Flags().StringVar(&build, "build", "", "build number (required)")
+	cmd.Flags().DurationVar(&timeout, "timeout", 45*time.Minute, "give up after this long")
+	cmd.Flags().DurationVar(&interval, "interval", 30*time.Second, "poll interval")
+
+	return cmd
+}
+
+// ─── submit ───────────────────────────────────────────────────────────────────
+
+func newSubmitCmd() *cobra.Command {
+	var (
+		app          string
+		version      string
+		build        string
+		whatsNew     string
+		whatsNewFile string
+		skipWhatsNew bool
+		locales      []string
+		phased       bool
+		releaseType  string
+		encryption   bool
+		dryRun       bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "submit",
+		Short: "Submit a processed build to App Store review",
+		Long: `Submit an App Store version for review via appctl submit: set What's New,
+attach the VALID build, answer export compliance when needed, optionally enable
+phased release, then create and submit the review submission. Only a version in
+PREPARE_FOR_SUBMISSION is touched. Run 'storesubmit wait' first.
+
+--dry-run runs only read-only checks and shows the plan.
+
+Examples:
+  storesubmit submit --app venus --version 2.4.0 --build 17 --whats-new-file notes.txt --dry-run
+  storesubmit submit --app venus --version 2.4.0 --build 17 --whats-new-file notes.txt --phased-release --release-type MANUAL`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if app == "" {
+				usageError(cmd, "--app is required")
+			}
+			if version == "" || build == "" {
+				usageError(cmd, "--version and --build are required")
+			}
+			env := storesubmit.Submit(storesubmit.SubmitParams{
+				App: app, Version: version, Build: build,
+				WhatsNew: whatsNew, WhatsNewFile: whatsNewFile, SkipWhatsNew: skipWhatsNew,
+				Locales: locales, PhasedRelease: phased, ReleaseType: releaseType,
+				UsesNonExemptEncryption: encryption, DryRun: dryRun,
+			})
+			emit(env, jsonFlag)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&app, "app", "", "app alias or App Store Connect id (required)")
+	cmd.Flags().StringVar(&version, "version", "", "marketing version, e.g. 2.4.0 (required)")
+	cmd.Flags().StringVar(&build, "build", "", "build number (required)")
+	cmd.Flags().StringVar(&whatsNewFile, "whats-new-file", "", "file with the What's New text")
+	cmd.Flags().StringVar(&whatsNew, "whats-new", "", "What's New text")
+	cmd.Flags().BoolVar(&skipWhatsNew, "skip-whats-new", false, "do not set What's New (first release)")
+	cmd.Flags().StringSliceVar(&locales, "locale", nil, "locale(s) for What's New (default en-US; repeatable)")
+	cmd.Flags().BoolVar(&phased, "phased-release", false, "enable phased release")
+	cmd.Flags().StringVar(&releaseType, "release-type", "", "MANUAL or AFTER_APPROVAL")
+	cmd.Flags().BoolVar(&encryption, "uses-non-exempt-encryption", false, "export compliance answer if the build has none")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "read-only checks and plan; do not submit")
 
 	return cmd
 }
@@ -322,8 +462,10 @@ func newDiagCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "diag",
 		Short: "Check required tools and credentials",
-		Long: `Verify that all required tools (adb, appctl) are available on PATH
-and that all necessary environment variables are set.
+		Long: `Verify that the required tools (adb, appctl; xcrun is optional and only
+needed for Apple uploads) are available on PATH and report which of the
+environment variables appctl reads are set: ASC_KEY_FILE, ASC_KEY_ID,
+ASC_ISSUER_ID, PLAY_KEY_FILE. Values are never printed.
 
 Examples:
   storesubmit diag
@@ -366,17 +508,27 @@ Examples:
 
 			fmt.Println()
 			w2 := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(w2, "ENV VAR\tPRESENT\tHINT")
+			fmt.Fprintln(w2, "ENV VAR\tPRESENT\tFILE\tHINT")
 			for _, e := range result.Env {
 				present := "no"
 				if e.Present {
 					present = "yes"
 				}
-				fmt.Fprintf(w2, "%s\t%s\t%s\n", e.Name, present, e.Hint)
+				file := "-"
+				if e.FileOK != nil {
+					file = "missing"
+					if *e.FileOK {
+						file = "ok"
+					}
+				}
+				fmt.Fprintf(w2, "%s\t%s\t%s\t%s\n", e.Name, present, file, e.Hint)
 			}
 			_ = w2.Flush()
 
 			fmt.Println()
+			if !result.EnvOK {
+				fmt.Println("Note: some variables are unset or point to a missing file; appctl then falls back to its built-in defaults.")
+			}
 			if result.AllOK {
 				fmt.Println("All required tools OK.")
 				os.Exit(exitOK)
@@ -409,12 +561,28 @@ UPLOAD ────────────────────────�
   # Android — upload to beta
   storesubmit upload --app com.example.app --path app.aab --track beta
 
-  # iOS — upload IPA to TestFlight
-  storesubmit upload --app com.example.app --path MyApp.ipa \
-    --store apple --track testflight
+  # Android — release notes and a draft production release
+  storesubmit upload --app com.example.app --path app.aab --track production \
+    --status draft --notes-file notes.txt
 
-  # Dry-run (no actual upload)
+  # iOS — deliver the IPA to App Store Connect (xcrun altool)
+  storesubmit upload --app venus --path MyApp.ipa --store apple
+
+  # iOS — only ask Apple to validate the IPA
+  storesubmit upload --app venus --path MyApp.ipa --store apple --validate-only
+
+  # Dry-run (local checks, nothing sent)
   storesubmit upload --app com.example.app --path app.aab --dry-run
+
+WAIT / SUBMIT (App Store) ──────────────────────────────────────────
+  # Wait until the uploaded build is VALID
+  storesubmit wait --app venus --version 2.4.0 --build 17
+
+  # Plan, then submit for review
+  storesubmit submit --app venus --version 2.4.0 --build 17 \
+    --whats-new-file notes.txt --dry-run
+  storesubmit submit --app venus --version 2.4.0 --build 17 \
+    --whats-new-file notes.txt --phased-release --release-type MANUAL
 
 PROMOTE ────────────────────────────────────────────────────────────
   storesubmit promote --app com.example.app --from internal --to alpha
@@ -462,10 +630,11 @@ EXIT CODES ───────────────────────
   3  file or resource not found
 
 REQUIRED ENV VARS ──────────────────────────────────────────────────
-  GOOGLE_APPLICATION_CREDENTIALS   # path to service-account JSON (Google Play)
-  APPSTORE_CONNECT_API_KEY         # key ID (App Store Connect)
-  APPSTORE_CONNECT_ISSUER_ID       # issuer UUID (App Store Connect)
-  APPSTORE_CONNECT_KEY_FILE        # path to .p8 private key (App Store Connect)
+  (read by appctl; storesubmit diag reports which are set, never their values)
+  ASC_KEY_FILE    # path to the App Store Connect .p8 private key
+  ASC_KEY_ID      # App Store Connect API key ID
+  ASC_ISSUER_ID   # App Store Connect issuer UUID
+  PLAY_KEY_FILE   # path to the Google Play service-account JSON
 
 MORE HELP ──────────────────────────────────────────────────────────
   storesubmit help <command>
