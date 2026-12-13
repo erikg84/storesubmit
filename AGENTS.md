@@ -1,6 +1,6 @@
 # AGENTS.md — storesubmit
 
-App store submission CLI — uploads AAB/IPA, promotes tracks, staged rollout. Wraps the `appctl` and `adb` CLI tools with a scriptable JSON interface.
+App store release CLI — uploads AAB/IPA, waits for processing, submits for review, promotes tracks, staged rollout. Wraps the `appctl` and `adb` CLI tools with a scriptable JSON interface.
 
 ## Workspace layout
 
@@ -33,15 +33,16 @@ Note: unlike some sibling `*ctl` repos, the binary lands in `bin/storesubmit`, n
 
 ## cmd vs pkg boundaries
 
-- `cmd/storesubmit/main.go`: cobra commands (`upload`, `promote`, `rollout`, `status`, `diag`, `cheatsheet`), flag parsing, `emit()` output/exit-code handling.
-- `pkg/storesubmit/core.go`: envelope types (`Envelope`, `NewPass`, `NewFail`), all store operations — `Upload`, `Promote`, `Rollout`, `Status`, `Diag` — which shell out to `appctl` (and check `adb`) via `runCommand`.
+- `cmd/storesubmit/main.go`: cobra commands (`upload`, `wait`, `submit`, `promote`, `rollout`, `status`, `diag`, `cheatsheet`), flag parsing, `emit()` output/exit-code handling.
+- `pkg/storesubmit/core.go`: envelope types (`Envelope`, `NewPass`, `NewFail`), all store operations — `Upload`, `Promote`, `Rollout`, `Status`, `Diag` — plus `release.go` (`Submit`, `Wait`), which shell out to `appctl` (and check `adb`) via `runCommand`.
 - New logic belongs in pkg; cmd only wires flags and formats.
 
 ## Gotchas
 
 - JSON envelope: `--json` root flag; shape `{schema_version, verdict, result|error}` with error `{code, message, suggestion}`.
-- Exit codes are decided in `emit()`: 0 pass; 3 for `file_not_found`/`not_found`; 2 for `missing_app`/`missing_path`/`missing_tracks`/`invalid_percentage`; 1 otherwise. Adding new error codes means updating that mapping.
+- Exit codes are decided in `emit()`: 0 pass; 3 for `file_not_found`/`not_found`; 2 for `missing_app`/`missing_path`/`missing_tracks`/`invalid_percentage`/`missing_version`/`missing_build`/`missing_notes`; 1 otherwise. Adding new error codes means updating that mapping.
 - All real work is delegated to the `appctl` binary; `appctl` must be on PATH and configured. `diag` checks `adb` and `appctl`.
-- Env vars: `GOOGLE_APPLICATION_CREDENTIALS` (Play), `APPSTORE_CONNECT_API_KEY` / `APPSTORE_CONNECT_ISSUER_ID` / `APPSTORE_CONNECT_KEY_FILE` (App Store Connect).
+- Env vars are the ones appctl reads: `ASC_KEY_FILE`, `ASC_KEY_ID`, `ASC_ISSUER_ID` (App Store Connect) and `PLAY_KEY_FILE` (Play). `diag` reports presence only, never values; `xcrun` is an optional tool (Apple uploads).
+- appctl's store-changing commands (`upload`, `promote`, `rollout`, `submit`) are dry unless `--yes`. storesubmit maps `--dry-run` to appctl `--dry-run` and everything else to `--yes`; they are called with `--output json` and decoded by `runRelease` ({mode, summary, details}). Tests use a recording fake `appctl` (`release_test.go`).
 - `CheckTool` tries `<tool> version` then falls back to `--version`.
 - `status` is read-only and never calls `appctl status` (which does not exist): it resolves the app to an appctl alias via `appctl apps --output json` (matching alias, Play package, ASC app ID, or iOS bundle id), then runs `appctl tracks` (Google Play) or `appctl versions` (App Store) with `--output json` and parses the `{verdict, result, error}` wrapper. Unit tests live in `pkg/storesubmit/status_test.go` using a fake `appctl`.
