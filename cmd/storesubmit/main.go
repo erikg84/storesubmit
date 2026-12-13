@@ -121,6 +121,16 @@ well-defined code: 0=success  1=fail  2=usage error  3=not-found.`,
 		newHistoryCmd(),
 		newDiagnoseCmd(),
 		newCheatsheetCmd(),
+		newReleaseCmd(),
+		newBuildCmd(),
+		newSignCmd(),
+		newVersionCmd(),
+		newProjectCmd(),
+		newKeystoreCmd(),
+		newOnboardCmd(),
+		newJobsCmd(),
+		newDocsCmd(),
+		newGuideCmd(),
 	)
 
 	return root
@@ -715,4 +725,64 @@ Examples:
   storesubmit diagnose weekend-playbook
   storesubmit diagnose iss-spotter --aab app.aab
   storesubmit diagnose --from-error "<error text>"`, "doctor")
+}
+
+// ─── release automation (appctl pass-through) ────────────────────────────────
+
+func newReleaseCmd() *cobra.Command {
+	return passthroughCmd("release", "One-command release orchestration (appctl release run|resume|runs|abort|verify|status)",
+		`Forwards to "appctl release ..." and returns appctl's v2 envelope unchanged.
+"release run <app> --version X" prints a plan; add --yes to execute. A step only a
+human can do exits 5 with error HUMAN_ACTION_REQUIRED and result.blocked; do the
+listed commands, then "release resume <run-id> --yes".
+
+Examples:
+  storesubmit release run weekend-playbook --version 1.1.1 --notes-file notes.txt
+  storesubmit release resume <run-id> --yes
+  storesubmit release verify cabinet-doors`)
+}
+
+func newBuildCmd() *cobra.Command {
+	return passthroughCmd("build", "Build and verify artifacts (appctl build android|ios|log)",
+		"Forwards to \"appctl build ...\": AAB (tests, bundleRelease, signer verification) and unsigned iOS archives, as tracked jobs (--detach).")
+}
+
+func newSignCmd() *cobra.Command {
+	return passthroughCmd("sign", "Sign an iOS archive on the signing host (appctl sign ios)",
+		"Forwards to \"appctl sign ios\": export on the signing host with automatic signing and the ASC API key; --check-host tests the keychain first.")
+}
+
+func newVersionCmd() *cobra.Command {
+	return passthroughCmd("version", "Repo vs store versions and version bump (appctl version show|bump)",
+		"Forwards to \"appctl version ...\": next free versionCode/build, collisions, and the file edits of a bump.")
+}
+
+func newProjectCmd() *cobra.Command {
+	return passthroughCmd("project", "Per-app project profile (appctl project show|init|set|check)",
+		"Forwards to \"appctl project ...\": repo, build and signing facts per app, and the preflight check.")
+}
+
+func newKeystoreCmd() *cobra.Command {
+	return passthroughCmd("keystore", "Find, verify and unlock the Android upload keystore (appctl keystore ...)",
+		"Forwards to \"appctl keystore ...\". Passwords are never printed: only the NAME of the variable that opens the keystore.")
+}
+
+func newOnboardCmd() *cobra.Command {
+	return passthroughCmd("onboard", "First-release checklist and console-only human steps (appctl onboard)",
+		"Forwards to \"appctl onboard <app>\".")
+}
+
+func newJobsCmd() *cobra.Command {
+	return passthroughCmd("jobs", "Tracked background jobs (appctl jobs list|status|logs|wait|cancel)",
+		"Forwards to \"appctl jobs ...\": use instead of pkill or tailing raw logs.")
+}
+
+func newDocsCmd() *cobra.Command {
+	return passthroughCmd("docs", "The appctl manual (appctl docs --all|--json|--coverage|--frictions)",
+		"Forwards to \"appctl docs ...\".")
+}
+
+func newGuideCmd() *cobra.Command {
+	return passthroughCmd("guide", "appctl guides and long help (appctl guide <topic|command>)",
+		"Forwards to \"appctl guide ...\" (alias of appctl help): release-ios, release-android, human-steps, frictions, ...")
 }
