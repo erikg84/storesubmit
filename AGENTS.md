@@ -44,4 +44,4 @@ Note: unlike some sibling `*ctl` repos, the binary lands in `bin/storesubmit`, n
 - All real work is delegated to the `appctl` binary; `appctl` must be on PATH and configured. `diag` checks `adb` and `appctl`.
 - Env vars: `GOOGLE_APPLICATION_CREDENTIALS` (Play), `APPSTORE_CONNECT_API_KEY` / `APPSTORE_CONNECT_ISSUER_ID` / `APPSTORE_CONNECT_KEY_FILE` (App Store Connect).
 - `CheckTool` tries `<tool> version` then falls back to `--version`.
-- `status` output parsing tolerates raw/JSON-lines appctl output — keep parsers defensive.
+- `status` is read-only and never calls `appctl status` (which does not exist): it resolves the app to an appctl alias via `appctl apps --output json` (matching alias, Play package, ASC app ID, or iOS bundle id), then runs `appctl tracks` (Google Play) or `appctl versions` (App Store) with `--output json` and parses the `{verdict, result, error}` wrapper. Unit tests live in `pkg/storesubmit/status_test.go` using a fake `appctl`.
