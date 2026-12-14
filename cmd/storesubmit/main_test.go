@@ -4,7 +4,7 @@ import "testing"
 
 func TestReleaseAutomationPassthroughsAreRegistered(t *testing.T) {
 	root := newRootCmd()
-	for _, name := range []string{"release", "build", "sign", "version", "project", "keystore", "onboard", "jobs", "docs", "guide", "history", "diagnose"} {
+	for _, name := range []string{"release", "build", "sign", "version", "project", "keystore", "onboard", "jobs", "self", "docs", "guide", "history", "diagnose"} {
 		c, _, err := root.Find([]string{name})
 		if err != nil || c == root {
 			t.Errorf("storesubmit lacks the %s pass-through", name)

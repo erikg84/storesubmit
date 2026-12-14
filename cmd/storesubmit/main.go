@@ -131,6 +131,7 @@ well-defined code: 0=success  1=fail  2=usage error  3=not-found.`,
 		newJobsCmd(),
 		newDocsCmd(),
 		newGuideCmd(),
+		newSelfCmd(),
 	)
 
 	return root
@@ -785,4 +786,9 @@ func newDocsCmd() *cobra.Command {
 func newGuideCmd() *cobra.Command {
 	return passthroughCmd("guide", "appctl guides and long help (appctl guide <topic|command>)",
 		"Forwards to \"appctl guide ...\" (alias of appctl help): release-ios, release-android, human-steps, frictions, ...")
+}
+
+func newSelfCmd() *cobra.Command {
+	return passthroughCmd("self", "Install and verify appctl across the fleet (appctl self install|rollback|rollout|status)",
+		"Forwards to \"appctl self ...\": cross-build, install with a rollback point, login-shell PATH verification (--fix-path), Windows hosts, and \"self status --hosts all\" to see which hosts are behind.")
 }
